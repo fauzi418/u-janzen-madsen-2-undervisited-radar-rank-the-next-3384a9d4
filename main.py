@@ -40,11 +40,13 @@ import statistics
 import sys
 
 # --- Parameter model v2 (dituning di 12 snapshot latihan; lihat design.md) ---
-M_CAP = 1.22        # laju tumbuh harian maksimum yang dipercaya
+# Revisi pasca-tolak thinking_revised: Theil-Sen 14 hari, M_CAP 1.18,
+# W_FAV 0.55, W_CONS 0.85, W_TREND 0.45 (dipilih dgn grid + stress test).
+M_CAP = 1.18        # laju tumbuh harian maksimum yang dipercaya
 HORIZON = 15        # hari pertumbuhan sebelum dianggap datar
-W_FAV = 0.45        # bobot log(favorites ratio / 0,05)
-W_CONS = 1.00       # bobot log(konsistensi vs puncak)
-W_TREND = 0.30      # bobot log(tren 3 hari terakhir)
+W_FAV = 0.55        # bobot log(favorites ratio / 0,05)
+W_CONS = 0.85       # bobot log(konsistensi vs puncak)
+W_TREND = 0.45      # bobot log(tren 3 hari terakhir)
 NEW_PENALTY = -2.0  # penalti game baru (paruh pertama nol semua)
 PICK_MIN = -0.5     # skor minimum untuk ikut dipilih
 GATE = 0.02         # skor kandidat terbaik di bawah ini -> jawab []
