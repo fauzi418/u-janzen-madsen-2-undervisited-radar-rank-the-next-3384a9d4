@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: tebak game Roblox kecil yang bakal breakout.
+"""Undervisited Radar v2: tebak game Roblox kecil yang bakal breakout.
 
 Cara kerja (singkat):
   1. Tiap game eligible (visits < 25.000) dinilai dari 14 hari terakhirnya.
-  2. Laju tumbuh harian diestimasi dua cara lalu dirata-rata (rata-rata
-     geometrik): slope log-linear 7 hari terakhir (cepat tanggap) dan
-     slope Theil-Sen 10 hari terakhir (tahan terhadap satu hari spike).
-     Laju dibatasi 1,00-1,15/hari supaya satu spike tidak meledak.
+  2. Laju tumbuh harian diestimasi dua cara, lalu diambil yang PALING
+     PESIMIS (min, bukan rata-rata): slope log-linear 7 hari terakhir
+     (cepat tanggap) dan slope Theil-Sen 14 hari terakhir (tahan terhadap
+     satu hari spike). Laju dibatasi 1,00-1,22/hari supaya satu spike
+     tidak meledak. Yang pesimis menang karena satu estimator yang
+     ketipu spike sudah cukup buat ngerusak proyeksi.
   3. Level saat ini = median 5 hari terakhir, dibatasi 2x median paruh
      kedua (supaya ekor spike tidak menggelembungkan level).
   4. Proyeksi 30 hari: tumbuh dgn laju itu selama 15 hari, lalu datar.
@@ -23,9 +25,9 @@ Cara kerja (singkat):
      bawah 0,02 (proyeksinya tidak sampai 100 ribu), jawab [].
      Kalau tidak, ambil kandidat berskor >= -0,5, maksimal 10, urut skor.
 
-I/O: baca /input/<id>.in, tulis /output/<id>.out. Lokasi mount dibaca dari
-environment (MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR) dengan fallback ke
-/input dan /output — begitu program jalan di semua driver grader (di
+I/O: baca <input>/<id>.in, tulis <output>/<id>.out. Lokasi mount dibaca
+dari environment (MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR) dengan fallback
+ke /input dan /output — begitu program jalan di semua driver grader (di
 sandbox docker variabel itu berisi /input dan /output; di driver process
 berisi direktori host). Argumen baris perintah boleh mengoverride keduanya
 untuk pengujian lokal. Deterministik, tanpa network, tanpa random, hanya
@@ -37,12 +39,12 @@ import os
 import statistics
 import sys
 
-# --- Parameter model (dituning di 12 snapshot latihan; lihat design.md) ---
-M_CAP = 1.15        # laju tumbuh harian maksimum yang dipercaya
+# --- Parameter model v2 (dituning di 12 snapshot latihan; lihat design.md) ---
+M_CAP = 1.22        # laju tumbuh harian maksimum yang dipercaya
 HORIZON = 15        # hari pertumbuhan sebelum dianggap datar
 W_FAV = 0.45        # bobot log(favorites ratio / 0,05)
-W_CONS = 1.25       # bobot log(konsistensi vs puncak)
-W_TREND = 0.45      # bobot log(tren 3 hari terakhir)
+W_CONS = 1.00       # bobot log(konsistensi vs puncak)
+W_TREND = 0.30      # bobot log(tren 3 hari terakhir)
 NEW_PENALTY = -2.0  # penalti game baru (paruh pertama nol semua)
 PICK_MIN = -0.5     # skor minimum untuk ikut dipilih
 GATE = 0.02         # skor kandidat terbaik di bawah ini -> jawab []
@@ -114,13 +116,14 @@ def score_game(g):
     if peak >= 3.0 * max(last3, 1) and d[-1] < 0.5 * peak:
         return None
 
-    # Laju tumbuh: rata-rata geometrik OLS-7 dan Theil-Sen-10.
+    # Laju tumbuh: yang paling pesimis dari OLS-7 dan Theil-Sen-14.
+    # Satu estimator yang ketipu spike tidak boleh lolos lewat rata-rata.
     recent7 = d[-7:]
     xs = [i for i, v in enumerate(recent7) if v > 0]
     ys = [math.log(v) for v in recent7 if v > 0]
     m_ols = max(1.0, math.exp(_ols_slope(xs, ys)))
-    m_ts = max(1.0, math.exp(_theil_sen(d[-10:])))
-    m = math.sqrt(m_ols * m_ts)
+    m_ts = max(1.0, math.exp(_theil_sen(d[-14:])))
+    m = min(m_ols, m_ts)
     m = max(1.0, min(m, M_CAP))
 
     need = NEED - g["visits"]
