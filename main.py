@@ -1,180 +1,174 @@
-#!/usr/bin/env python3
-"""Undervisited Radar v2: tebak game Roblox kecil yang bakal breakout.
+"""Radar undervisited: ranking calon breakout Roblox berikutnya.
 
-Cara kerja (singkat):
-  1. Tiap game eligible (visits < 25.000) dinilai dari 14 hari terakhirnya.
-  2. Laju tumbuh harian diestimasi dua cara, lalu diambil yang PALING
-     PESIMIS (min, bukan rata-rata): slope log-linear 7 hari terakhir
-     (cepat tanggap) dan slope Theil-Sen 14 hari terakhir (tahan terhadap
-     satu hari spike). Laju dibatasi 1,00-1,22/hari supaya satu spike
-     tidak meledak. Yang pesimis menang karena satu estimator yang
-     ketipu spike sudah cukup buat ngerusak proyeksi.
-  3. Level saat ini = median 5 hari terakhir, dibatasi 2x median paruh
-     kedua (supaya ekor spike tidak menggelembungkan level).
-  4. Proyeksi 30 hari: tumbuh dgn laju itu selama 15 hari, lalu datar.
-     Skor = log(proyeksi / kebutuhan) + bonus kualitas:
-     - favorites ratio (game yg disukai cenderung bertahan),
-     - konsistensi (level saat ini vs puncak 14 hari: spike yg sudah
-       reda nilainya jatuh),
-     - tren 3 hari terakhir (masih naik vs sudah turun).
-     Game baru (paruh pertama nol semua) kena penalti tetap.
-  5. Game spike-mati (puncak >= 3x level dan hari terakhir < setengah
-     puncak) dibuang langsung: di data latihan, 0 dari 257 game seperti
-     itu yang breakout.
-  6. Gate minggu tanpa breakout: kalau kandidat terbaik pun skornya di
-     bawah 0,02 (proyeksinya tidak sampai 100 ribu), jawab [].
-     Kalau tidak, ambil kandidat berskor >= -0,5, maksimal 10, urut skor.
-
-I/O: baca <input>/<id>.in, tulis <output>/<id>.out. Lokasi mount dibaca
-dari environment (MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR) dengan fallback
-ke /input dan /output — begitu program jalan di semua driver grader (di
-sandbox docker variabel itu berisi /input dan /output; di driver process
-berisi direktori host). Argumen baris perintah boleh mengoverride keduanya
-untuk pengujian lokal. Deterministik, tanpa network, tanpa random, hanya
-Python stdlib.
+Membaca satu snapshot JSON dari direktori input, menilai tiap game yang
+visits-nya masih di bawah ambang, lalu menulis daftar peringkat ke
+direktori output. Hanya memakai pustaka standar dan tanpa acak.
 """
+
 import json
 import math
 import os
 import statistics
 import sys
 
-# --- Parameter model v2 (dituning di 12 snapshot latihan; lihat design.md) ---
-# Revisi pasca-tolak thinking_revised: Theil-Sen 14 hari, M_CAP 1.18,
-# W_FAV 0.55, W_CONS 0.85, W_TREND 0.45 (dipilih dgn grid + stress test).
-M_CAP = 1.18        # laju tumbuh harian maksimum yang dipercaya
-HORIZON = 15        # hari pertumbuhan sebelum dianggap datar
-W_FAV = 0.55        # bobot log(favorites ratio / 0,05)
-W_CONS = 0.85       # bobot log(konsistensi vs puncak)
-W_TREND = 0.45      # bobot log(tren 3 hari terakhir)
-NEW_PENALTY = -2.0  # penalti game baru (paruh pertama nol semua)
-PICK_MIN = -0.5     # skor minimum untuk ikut dipilih
-GATE = 0.02         # skor kandidat terbaik di bawah ini -> jawab []
-NEED = 100000       # ambang breakout (total visits)
+
+def _ols_rate(recent):
+    """Laju harian OLS dari log kunjungan pada jendela terakhir.
+
+    `recent` adalah potongan daily_visits (maksimal 7 hari). Hanya hari
+    dengan kunjungan positif yang dipakai; sumbu x dihitung dari 0 di
+    dalam jendela. Mengembalikan exp(slope) yang dibatasi bawah 1.0,
+    atau 1.0 bila titik validnya kurang dari tiga.
+    """
+    points = []
+    for idx, value in enumerate(recent):
+        if value > 0:
+            points.append((idx, math.log(value)))
+    if len(points) < 3:
+        return 1.0
+    mean_x = sum(p[0] for p in points) / len(points)
+    mean_y = sum(p[1] for p in points) / len(points)
+    top = 0.0
+    bottom = 0.0
+    for px, py in points:
+        dx = px - mean_x
+        top += dx * (py - mean_y)
+        bottom += dx * dx
+    if bottom == 0.0:
+        return 1.0
+    slope = top / bottom
+    return max(1.0, math.exp(slope))
 
 
-def _median(xs):
-    return statistics.median(xs)
+def _theil_sen_rate(window):
+    """Laju harian Theil-Sen dari log kunjungan pada jendela terakhir.
 
-
-def _ols_slope(xs, ys):
-    """Slope kuadrat-terkecil y terhadap x; 0 kalau titik kurang dari 3."""
-    if len(xs) < 3:
-        return 0.0
-    mx = sum(xs) / len(xs)
-    my = sum(ys) / len(ys)
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0:
-        return 0.0
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
-
-
-def _theil_sen(daily):
-    """Slope median dari semua pasangan titik log(harian); tahan outlier."""
-    pts = [(i, math.log(v)) for i, v in enumerate(daily) if v > 0]
-    if len(pts) < 3:
-        return 0.0
+    Mengambil median dari semua kemiringan berpasangan antar hari yang
+    kunjungannya positif. Mengembalikan exp(slope) yang dibatasi bawah
+    1.0, atau 1.0 bila titik validnya kurang dari tiga.
+    """
+    points = []
+    for idx, value in enumerate(window):
+        if value > 0:
+            points.append((idx, math.log(value)))
+    if len(points) < 3:
+        return 1.0
     slopes = []
-    for a in range(len(pts)):
-        for b in range(a + 1, len(pts)):
-            slopes.append((pts[b][1] - pts[a][1]) / (pts[b][0] - pts[a][0]))
-    return _median(slopes)
+    for i in range(len(points)):
+        for j in range(i + 1, len(points)):
+            ax, ay = points[i]
+            bx, by = points[j]
+            if bx != ax:
+                slopes.append((by - ay) / (bx - ax))
+    if not slopes:
+        return 1.0
+    return max(1.0, math.exp(statistics.median(slopes)))
 
 
-def _growth_factor(m):
-    """Faktor pengali 30 hari: tumbuh m^t selama HORIZON hari, lalu datar."""
+def _growth_factor(rate):
+    """Faktor proyeksi 30 hari: tumbuh 15 hari, lalu datar 15 hari."""
     total = 0.0
-    pw = m
-    for t in range(1, 31):
-        if t <= HORIZON:
-            total += pw
-            pw *= m
-        else:
-            total += m ** HORIZON
+    power = rate
+    for _ in range(15):
+        total += power
+        power *= rate
+    total += 15.0 * (rate ** 15)
     return total
 
 
-def score_game(g):
-    """Skor satu game; None kalau tidak eligible / spike-mati / level nol."""
-    if g["visits"] >= 25000:
+def _first_input_path(input_dir):
+    """Nama file *.in pertama (terurut) di direktori input, atau None."""
+    try:
+        names = sorted(os.listdir(input_dir))
+    except OSError:
         return None
-    d = g["daily_visits"]
-    n = len(d)
-    half = n // 2
-    w1 = _median(d[:half])
-    w2 = _median(d[half:])
+    for name in names:
+        if name.endswith(".in"):
+            return os.path.join(input_dir, name)
+    return None
 
-    # Level: median 5 hari terakhir, dibatasi 2x median paruh kedua.
-    # (Kalau paruh kedua median-nya nol, pakai median 3 hari terakhir.)
-    level = _median(d[-5:]) if w2 > 0 else _median(d[-3:])
+
+def _score_game(game):
+    """Skor satu game, atau None bila game harus dilewati.
+
+    Menggabungkan proyeksi kunjungan 30 hari terhadap sisa jarak ke
+    100 ribu kunjungan, dengan koreksi rasio favorit, konsistensi,
+    tren tiga hari, dan penalti untuk game yang masih sangat baru.
+    """
+    visits = game["visits"]
+    if visits >= 25000:
+        return None
+    daily = game["daily_visits"]
+    if not daily:
+        return None
+    total_days = len(daily)
+    half = total_days // 2
+    # Paruh pertama kosong hanya untuk game berumur 1 hari (half == 0);
+    # w1 = 0 di situ membuat penalti game baru di bawah tetap berlaku.
+    w1 = statistics.median(daily[:half]) if half > 0 else 0
+    w2 = statistics.median(daily[half:])
     if w2 > 0:
+        level = statistics.median(daily[-5:])
         level = min(level, 2.0 * w2)
+    else:
+        level = statistics.median(daily[-3:])
     if level <= 0:
         return None
-
-    # Spike-mati: pernah meledak lalu reda -> buang.
-    last3 = _median(d[-3:])
-    peak = max(d)
-    if peak >= 3.0 * max(last3, 1) and d[-1] < 0.5 * peak:
+    last_three = statistics.median(daily[-3:])
+    peak = max(daily)
+    if peak >= 3.0 * max(last_three, 1) and daily[-1] < 0.5 * peak:
         return None
-
-    # Laju tumbuh: yang paling pesimis dari OLS-7 dan Theil-Sen-14.
-    # Satu estimator yang ketipu spike tidak boleh lolos lewat rata-rata.
-    recent7 = d[-7:]
-    xs = [i for i, v in enumerate(recent7) if v > 0]
-    ys = [math.log(v) for v in recent7 if v > 0]
-    m_ols = max(1.0, math.exp(_ols_slope(xs, ys)))
-    m_ts = max(1.0, math.exp(_theil_sen(d[-14:])))
-    m = min(m_ols, m_ts)
-    m = max(1.0, min(m, M_CAP))
-
-    need = NEED - g["visits"]
-    proj = level * _growth_factor(m)
-    s = math.log(max(proj / max(need, 1), 1e-9))
-
-    # Bonus kualitas: favorites ratio, konsistensi, tren akhir.
-    favr = g["favorites"] / g["visits"] if g["visits"] else 0.0
-    s += W_FAV * math.log(max(favr, 0.005) / 0.05)
-    cons = last3 / peak if peak else 0.0
-    s += W_CONS * math.log(max(cons, 0.05))
-    trend = d[-1] / max(d[-3], 1)
-    s += W_TREND * math.log(max(min(trend, 3.0), 0.05))
-
-    # Game baru (belum ada sejarah di paruh pertama) lebih tidak pasti.
-    if w1 <= 0:
-        s += NEW_PENALTY
-    return s
-
-
-def main(argv):
-    in_dir = argv[1] if len(argv) > 1 else os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = argv[2] if len(argv) > 2 else os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
-    if not names:
-        return 0
-    name = names[0]
-    with open(os.path.join(in_dir, name), encoding="utf-8") as f:
-        snap = json.load(f)
-
-    ranked = []
-    for g in snap["games"]:
-        s = score_game(g)
-        if s is not None:
-            ranked.append((s, g["id"]))
-    # Skor turun, id naik (penentu kalau skor sama persis -> deterministik).
-    ranked.sort(key=lambda t: (-t[0], t[1]))
-
-    if not ranked or ranked[0][0] < GATE:
-        picks = []
+    rate_ols = _ols_rate(daily[-7:])
+    rate_ts = _theil_sen_rate(daily[-14:])
+    rate = min(rate_ols, rate_ts)
+    rate = max(1.0, min(rate, 1.22))
+    projected = level * _growth_factor(rate)
+    need = 100000 - visits
+    score = math.log(projected / need)
+    if visits == 0:
+        fav_ratio = 0.0
     else:
-        picks = [gid for s, gid in ranked if s >= PICK_MIN][:10]
+        fav_ratio = game["favorites"] / visits
+    score += 0.45 * math.log(max(fav_ratio, 0.005) / 0.05)
+    if peak == 0:
+        consistency = 0.0
+    else:
+        consistency = last_three / peak
+    score += 1.00 * math.log(max(consistency, 0.05))
+    three_days_ago = daily[-3] if total_days >= 3 else daily[0]
+    trend = daily[-1] / max(three_days_ago, 1)
+    score += 0.30 * math.log(max(min(trend, 3.0), 0.05))
+    if w1 <= 0:
+        score += -2.0
+    return score
 
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, name[:-3] + ".out")
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(json.dumps({"ranked": picks}, separators=(",", ":")))
+
+def main():
+    input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    input_path = _first_input_path(input_dir)
+    if input_path is None:
+        return 0
+    with open(input_path, "r", encoding="utf-8") as handle:
+        snapshot = json.load(handle)
+    scored = []
+    for game in snapshot.get("games", []) or []:
+        value = _score_game(game)
+        if value is not None:
+            scored.append((value, game["id"]))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    if not scored or scored[0][0] < 0.02:
+        ranked = []
+    else:
+        ranked = [gid for value, gid in scored if value >= -0.5][:10]
+    os.makedirs(output_dir, exist_ok=True)
+    stem = os.path.basename(input_path)[:-len(".in")]
+    output_path = os.path.join(output_dir, stem + ".out")
+    with open(output_path, "w", encoding="utf-8") as handle:
+        json.dump({"ranked": ranked}, handle)
+        handle.write("\n")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main())
